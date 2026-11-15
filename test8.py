@@ -69,6 +69,11 @@ async def main():
 
     await download_schedule(URL, PDF_FILENAME)
     table = await get_table(PDF_FILENAME)
-    for i in by_name(table, input('class: ')): print(i)
+    lessons = by_name(table, input('group: '))
+    print(type(lessons))
+    if lessons != []:
+        for i in lessons: print(i)
+    else:
+        print('group not found')
 
 asyncio.run(main())
