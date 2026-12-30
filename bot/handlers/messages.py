@@ -1,20 +1,26 @@
 from telethon import events
 from client import bot
+from telethon.tl.custom.message import Message
 
 from database.db import *
-
+import checks
 
 
 @bot.on(events.NewMessage(pattern=r'^/start$'))
-async def text_handler(event):
-    print('sas')
+async def menu(event: events.NewMessage):
     sender = await event.get_sender()
-    await add_user(telegram_id=sender.id)
-    async with bot.conversation(event.chat_id) as conv:
-        await conv.send_message('Hello! send group name')
+    message: Message = event.message
+    if await user_exists() == False:
+        await add_user(telegram_id=sender.id)
+        async with bot.conversation(message.chat_id) as conv:
+            await conv.send_message('Hello! send group name')
 
-        response = await conv.get_response()
-        text = response.raw_text
-        await update_group(event.sender_id, text)
-        await conv.send_message('got it!')
+            response = await conv.get_response()
+            if await checks.group_name(response.raw_text) == True:
+                await update_group(message.sender_id, response.raw_text)
+                await conv.send_message(f'got it!')
+            else:
+                await conv.send_message('error')
+    else:
+        await message.reply('menu')
     
