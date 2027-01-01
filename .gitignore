@@ -1,0 +1,11 @@
+.vscode/
+bot.db
+bot.session
+bot/.env
+bot/__pycache__/
+bot/bot.session
+bot/client.py
+bot/database/__pycache__/
+bot/handlers/__pycache__/
+debug_info/
+tests/
