@@ -9,3 +9,5 @@ bot/database/__pycache__/
 bot/handlers/__pycache__/
 debug_info/
 tests/
+test_site/
+bot/parser/__pycache__/
