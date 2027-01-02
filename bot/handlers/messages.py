@@ -10,7 +10,7 @@ import checks
 async def menu(event: events.NewMessage):
     sender = await event.get_sender()
     message: Message = event.message
-    if await user_exists() == False:
+    if not await user_exists(sender.id):
         await add_user(telegram_id=sender.id)
         async with bot.conversation(message.chat_id) as conv:
             await conv.send_message('Hello! send group name')

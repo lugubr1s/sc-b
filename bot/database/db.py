@@ -18,12 +18,13 @@ async def add_user(telegram_id: int):
 
         await db.commit()
 
-async def user_exists(telegram_id: int):
+async def user_exists(telegram_id: int) -> bool:
     async with aiosqlite.connect(DB_PATH) as db:
-        if await db.execute_fetchall('SELECT * FROM users WHERE telegram_id = ?', (2132,)) != []:
-            return True
-        else:
-            return False
+        result = await db.execute_fetchall(
+            'SELECT 1 FROM users WHERE telegram_id = ?',
+            (telegram_id,)
+        )
+        return bool(result)
 
 async def update_group(telegram_id: int, group: str):
     group = group.upper().strip().replace(' ', '')
@@ -39,3 +40,12 @@ async def update_group(telegram_id: int, group: str):
         """, (telegram_id, group))
 
         await db.commit()
+
+async def select_by_group(group: str):
+    group = group.upper().strip().replace(' ', '')
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        users = await db.execute_fetchall("""
+            SELECT telegram_id FROM service WHERE group_name = ?
+""", (group,))
+        print(users)
