@@ -1,4 +1,4 @@
-"""Асинхронное извлечение расписания класса из PDF."""
+"""Асинхронное извлечение расписания одного или всех классов из PDF."""
 
 from __future__ import annotations
 
@@ -74,6 +74,9 @@ class Lesson(TypedDict):
     time: str
     subject: str | None
     source: str
+
+
+Schedules = dict[str, list[Lesson]]
 
 
 def normalize_class(value: str) -> str:
@@ -350,10 +353,9 @@ def active_vertical_coordinates(
     return cluster_coordinates(active, tolerance=1.2)
 
 
-def find_cell_bounds(
-    geometry: dict[str, Any], center_x: float, y0: float, y1: float
+def _cell_bounds(
+    active_x: list[float], center_x: float
 ) -> tuple[float, float] | None:
-    active_x = active_vertical_coordinates(geometry, y0, y1)
     lefts = [x for x in active_x if x < center_x - 1]
     rights = [x for x in active_x if x > center_x + 1]
 
@@ -637,88 +639,48 @@ def find_header_rows(
     return found
 
 
-def find_class_by_fixed_layout(
-    geometry: dict[str, Any],
-    header_rows: list[tuple[float, float]],
-    wanted: str,
-) -> tuple[float, float, float] | None:
-    layouts = (TOP_CLASSES, BOTTOM_CLASSES)
-
-    for row_index, (y0, y1) in enumerate(header_rows):
-        if row_index >= len(layouts):
-            break
-
-        labels = layouts[row_index]
-        if wanted not in labels:
-            continue
-
-        xs = active_vertical_coordinates(geometry, y0, y1)
-        cells = [
-            (left, right)
-            for left, right in zip(xs, xs[1:])
-            if right - left >= 8 and left >= geometry["time_right"] - 2
-        ]
-
-        class_index = labels.index(wanted)
-        if class_index >= len(cells):
-            continue
-
-        left, right = cells[class_index]
-        LOGGER.debug(
-            "Класс %s найден по фиксированному порядку: колонка %d, x=%.2f..%.2f",
-            wanted,
-            class_index + 1,
-            left,
-            right,
-        )
-        return (left + right) / 2, y0, y1
-
-    return None
-
-
-def find_class_in_header(
+def _class_columns(
     page,
     geometry: dict[str, Any],
-    header_rows: list[tuple[float, float]],
-    class_name: str,
+    header: tuple[float, float],
+    block: int,
     ocr: OCRReader,
-    force_ocr: bool = False,
-) -> tuple[float, float, float] | None:
-    """Возвращает (центр колонки, верх заголовка, низ заголовка)."""
-    wanted = normalize_class(class_name)
-    header_cells: list[tuple[float, float, float, float]] = []
+    force_ocr: bool,
+) -> dict[str, float]:
+    y0, y1 = header
+    xs = active_vertical_coordinates(geometry, y0, y1)
+    cells = [
+        (left + 0.25, y0 + 0.15, right - 0.25, y1 - 0.15)
+        for left, right in zip(xs, xs[1:])
+        if right - left >= 8 and left >= geometry["time_right"] - 2
+    ]
+    layouts = (TOP_CLASSES, BOTTOM_CLASSES)
+    layout = layouts[block] if block < len(layouts) else []
+    names = [
+        "" if force_ocr else normalize_class(extract_pdf_text(page, bbox) or "")
+        for bbox in cells
+    ]
+    use_layout = len(cells) >= len(layout) and all(
+        not CLASS_RE.fullmatch(name) or name == expected
+        for name, expected in zip(names, layout)
+    )
 
-    for y0, y1 in header_rows:
-        xs = active_vertical_coordinates(geometry, y0, y1)
-        for left, right in zip(xs, xs[1:]):
-            if right - left < 8:
+    columns = {}
+    for index, (name, bbox) in enumerate(zip(names, cells)):
+        if not CLASS_RE.fullmatch(name):
+            if use_layout and index < len(layout):
+                name = layout[index]
+            elif use_layout and block == 1 and index == len(layout) and not name:
+                # В нижнем блоке справа бывает пустая колонка.
                 continue
-            if left < geometry["time_right"] - 2:
-                continue
-            header_cells.append((left, y0, right, y1))
+            else:
+                text = ocr.recognize(bbox, psm=7, language="eng")
+                name = normalize_ocr_class(text or "")
+                if not CLASS_RE.fullmatch(name):
+                    continue
 
-    if not force_ocr:
-        for left, y0, right, y1 in header_cells:
-            bbox = (left + 0.25, y0 + 0.15, right - 0.25, y1 - 0.15)
-            text = extract_pdf_text(page, bbox)
-            if normalize_class(text or "") == wanted:
-                LOGGER.debug("Класс %s найден в текстовом слое.", wanted)
-                return (left + right) / 2, y0, y1
-
-    fixed_match = find_class_by_fixed_layout(geometry, header_rows, wanted)
-    if fixed_match is not None:
-        LOGGER.info("Класс %s найден по фиксированной структуре таблицы.", wanted)
-        return fixed_match
-
-    LOGGER.info("Класс %s не найден по тексту или структуре. Ищу через OCR.", wanted)
-    for left, y0, right, y1 in header_cells:
-        bbox = (left + 0.25, y0 + 0.15, right - 0.25, y1 - 0.15)
-        text = ocr.recognize(bbox, psm=7, language="eng")
-        if normalize_ocr_class(text or "") == wanted:
-            LOGGER.debug("Класс %s найден через OCR.", wanted)
-            return (left + right) / 2, y0, y1
-
-    return None
+        columns[name] = (bbox[0] + bbox[2]) / 2
+    return columns
 
 
 def parse_time_cell(
@@ -756,11 +718,100 @@ def _validate_class(class_name: str) -> str:
     return wanted
 
 
-def _parse_schedule(
-    filename: str | Path | bytes,
-    wanted: str,
+def _read_subject(
+    page,
+    ocr: OCRReader,
+    bounds: tuple[float, float],
+    y0: float,
+    y1: float,
     force_ocr: bool,
-) -> list[Lesson]:
+) -> tuple[str | None, str]:
+    left, right = bounds
+    bbox = (left + 0.25, y0 + 0.2, right - 0.25, y1 - 0.2)
+    if not force_ocr:
+        text = extract_pdf_text(page, bbox)
+        if text:
+            return text, "pdf_text"
+    text = ocr.recognize(bbox, psm=7)
+    return text, "ocr" if text else "empty"
+
+
+def _parse_block(
+    page,
+    geometry: dict[str, Any],
+    ocr: OCRReader,
+    columns: dict[str, float],
+    header_bottom: float,
+    section_end: float,
+    force_ocr: bool,
+) -> Schedules:
+    schedules: Schedules = {name: [] for name in columns}
+    lesson_fallback = 1
+
+    row_pairs = [
+        (y0, y1)
+        for y0, y1 in zip(geometry["row_ys"], geometry["row_ys"][1:])
+        if y0 >= header_bottom - 1
+        and y1 <= section_end + 1
+        and 7 <= y1 - y0 <= 20
+    ]
+
+    for y0, y1 in row_pairs:
+        time_bbox = (
+            geometry["time_left"] + 0.3,
+            y0 + 0.2,
+            geometry["time_right"] - 0.3,
+            y1 - 0.2,
+        )
+
+        time_text = None if force_ocr else extract_pdf_text(page, time_bbox)
+        parsed_time = parse_time_cell(
+            time_text,
+            lesson_fallback,
+            trust_lesson_number=bool(time_text),
+        )
+
+        if parsed_time is None:
+            time_text = ocr.recognize(time_bbox, psm=7)
+            # OCR часто путает номера уроков, поэтому считаем их по порядку.
+            parsed_time = parse_time_cell(
+                time_text,
+                lesson_fallback,
+                trust_lesson_number=False,
+            )
+
+        if parsed_time is None:
+            continue
+
+        lesson_number, lesson_time = parsed_time
+        lesson_fallback = lesson_number + 1
+
+        xs = active_vertical_coordinates(geometry, y0, y1)
+        # Объединённую ячейку читаем один раз для всех её классов.
+        subjects = {}
+        for name, center in columns.items():
+            bounds = _cell_bounds(xs, center)
+            if bounds is None:
+                subject, source = None, "missing_geometry"
+            else:
+                if bounds not in subjects:
+                    subjects[bounds] = _read_subject(page, ocr, bounds, y0, y1, force_ocr)
+                subject, source = subjects[bounds]
+
+            schedules[name].append({
+                "lesson": lesson_number,
+                "time": lesson_time,
+                "subject": subject,
+                "source": source,
+            })
+    return schedules
+
+
+def _parse_schedules(
+    filename: str | Path | bytes,
+    wanted: str | None,
+    force_ocr: bool,
+) -> Schedules:
     source = BytesIO(filename) if isinstance(filename, bytes) else filename
     with pdfplumber.open(source) as pdf:
         if not pdf.pages:
@@ -779,113 +830,42 @@ def _parse_schedule(
                 "Проверь качество PDF и наличие русского языка в Tesseract."
             )
 
-        selected = find_class_in_header(
-            page,
-            geometry,
-            header_rows,
-            wanted,
-            ocr,
-            force_ocr=force_ocr,
-        )
-        if selected is None:
-            raise ValueError(
-                f"Класс {wanted} не найден. Проверь написание или качество PDF."
-            )
-
-        class_center, header_top, header_bottom = selected
-
-        next_headers = [
-            y0 for y0, _ in header_rows
-            if y0 > header_top + 1
-        ]
-        section_end = min(next_headers) if next_headers else max(geometry["row_ys"])
-
-        schedule: list[Lesson] = []
-        lesson_fallback = 1
-
-        row_pairs = [
-            (y0, y1)
-            for y0, y1 in zip(geometry["row_ys"], geometry["row_ys"][1:])
-            if y0 >= header_bottom - 1
-            and y1 <= section_end + 1
-            and 7 <= y1 - y0 <= 20
-        ]
-
-        for y0, y1 in row_pairs:
-            time_bbox = (
-                geometry["time_left"] + 0.3,
-                y0 + 0.2,
-                geometry["time_right"] - 0.3,
-                y1 - 0.2,
-            )
-
-            time_text = None if force_ocr else extract_pdf_text(page, time_bbox)
-            parsed_time = parse_time_cell(
-                time_text,
-                lesson_fallback,
-                trust_lesson_number=bool(time_text),
-            )
-
-            if parsed_time is None:
-                time_text = ocr.recognize(time_bbox, psm=7)
-                # OCR часто путает номера уроков, поэтому считаем их по порядку.
-                parsed_time = parse_time_cell(
-                    time_text,
-                    lesson_fallback,
-                    trust_lesson_number=False,
-                )
-
-            if parsed_time is None:
+        schedules: Schedules = {}
+        for block, header in enumerate(header_rows):
+            columns = _class_columns(page, geometry, header, block, ocr, force_ocr)
+            if wanted is not None:
+                if wanted not in columns:
+                    continue
+                columns = {wanted: columns[wanted]}
+            if not columns:
                 continue
 
-            lesson_number, lesson_time = parsed_time
-            lesson_fallback = lesson_number + 1
+            section_end = (
+                header_rows[block + 1][0]
+                if block + 1 < len(header_rows)
+                else max(geometry["row_ys"])
+            )
+            schedules.update(_parse_block(
+                page, geometry, ocr, columns, header[1], section_end, force_ocr
+            ))
+            if wanted is not None:
+                break
 
-            bounds = find_cell_bounds(geometry, class_center, y0, y1)
-            if bounds is None:
-                LOGGER.warning(
-                    "Не нашёл вертикальные границы ячейки класса %s для строки %.2f–%.2f.",
-                    wanted,
-                    y0,
-                    y1,
+        if not schedules:
+            if wanted is not None:
+                raise ValueError(
+                    f"Класс {wanted} не найден. Проверь написание или качество PDF."
                 )
-                subject = None
-                subject_source = "missing_geometry"
-            else:
-                cell_left, cell_right = bounds
-                subject_bbox = (
-                    cell_left + 0.25,
-                    y0 + 0.2,
-                    cell_right - 0.25,
-                    y1 - 0.2,
-                )
+            raise ValueError("Не удалось определить классы в заголовках расписания.")
+        return schedules
 
-                subject_text = (
-                    None if force_ocr
-                    else extract_pdf_text(page, subject_bbox)
-                )
 
-                if subject_text:
-                    subject = subject_text
-                    subject_source = "pdf_text"
-                else:
-                    subject = ocr.recognize(subject_bbox, psm=7)
-                    subject_source = "ocr" if subject else "empty"
-
-            schedule.append({
-                "lesson": lesson_number,
-                "time": lesson_time,
-                "subject": clean_text(subject),
-                "source": subject_source,
-            })
-
-        LOGGER.info(
-            "Класс %s: найдено уроков: %d. Источник сетки: %s",
-            wanted,
-            len(schedule),
-            geometry["source"],
-        )
-        return schedule
+async def parse_all_schedules(
+    filename: str | Path | bytes,
+    force_ocr: bool = False,
+) -> Schedules:
+    """Возвращает расписание из одного PDF по классам, например schedules["10Б"]."""
+    return await asyncio.to_thread(_parse_schedules, filename, None, force_ocr)
 
 
 async def parse_schedule(
@@ -895,7 +875,8 @@ async def parse_schedule(
 ) -> list[Lesson]:
     """Разбирает локальный PDF или его содержимое в байтах без обращения к сети."""
     wanted = _validate_class(class_name)
-    return await asyncio.to_thread(_parse_schedule, filename, wanted, force_ocr)
+    schedules = await asyncio.to_thread(_parse_schedules, filename, wanted, force_ocr)
+    return schedules[wanted]
 
 
 def _save_pdf(destination: Path, content: bytes) -> None:
@@ -935,6 +916,25 @@ async def download_schedule(url: str, filename: str | Path | None = None) -> byt
     return content
 
 
+async def _schedule_source(pdf_path: str | Path, download: bool, url: str) -> Path | bytes:
+    path = Path(pdf_path)
+    if download or not await asyncio.to_thread(path.exists):
+        return await download_schedule(url, path)
+    return path
+
+
+async def get_all_schedules(
+    pdf_path: str | Path = DEFAULT_PDF,
+    *,
+    download: bool = False,
+    url: str = URL,
+    force_ocr: bool = False,
+) -> Schedules:
+    """Скачивает PDF при отсутствии или download=True и возвращает все расписания."""
+    source = await _schedule_source(pdf_path, download, url)
+    return await parse_all_schedules(source, force_ocr)
+
+
 async def get_schedule(
     class_name: str,
     pdf_path: str | Path = DEFAULT_PDF,
@@ -945,10 +945,9 @@ async def get_schedule(
 ) -> list[Lesson]:
     """Читает расписание из файла, скачивая его при отсутствии или download=True."""
     wanted = _validate_class(class_name)
-    source: Path | bytes = Path(pdf_path)
-    if download or not await asyncio.to_thread(source.exists):
-        source = await download_schedule(url, source)
-    return await asyncio.to_thread(_parse_schedule, source, wanted, force_ocr)
+    source = await _schedule_source(pdf_path, download, url)
+    schedules = await asyncio.to_thread(_parse_schedules, source, wanted, force_ocr)
+    return schedules[wanted]
 
 
 def print_schedule(class_name: str, lessons: list[Lesson]) -> None:

@@ -11,3 +11,4 @@ debug_info/
 tests/
 test_site/
 bot/parser/__pycache__/
+sched.pdf
